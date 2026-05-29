@@ -90,78 +90,84 @@ class ExamMonitoringService extends BaseService
      */
     public function processBulkSync(array $answers, array $monitorings, array $cheatCounters): array
     {
+        Log::info("ExamMonitoringService processBulkSync ", [$answers]);
         return DB::transaction(function () use ($answers, $monitorings, $cheatCounters) {
             try {
-                // 1. Bulk Insert Monitorings
-                if (!empty($monitorings)) {
-                    // Validasi atau persiapkan data monitoring jika perlu
-                    $monitoringRows = array_map(function ($monitoring) {
-                        return array_merge($monitoring, [
-                            'id' => Str::uuid()->toString(),
-                            'created_at' => $monitoring['created_at'] ?? now(),
-                            'updated_at' => $monitoring['updated_at'] ?? now(),
-                        ]);
-                    }, $monitorings);
-
-                    ExamMonitoring::insert($monitoringRows);
-                }
-
-                // 2. Process Answers (Upsert)
+                // 2. Process Answers (Update or Insert manual — tanpa upsert)
                 $userExamIds = [];
                 if (!empty($answers)) {
-                    $answerRows = array_map(function ($answer) {
+                    foreach ($answers as $answer) {
                         $isCorrect = false;
                         $score = 0;
                         $questionOptionId = null;
 
-                        // Di sistem nyata, kita perlu memverifikasi jawaban dengan kunci jawaban di sini.
-                        // Jika struktur database memungkinkan, panggil layanan yang dapat memvalidasi jawaban.
+                        // Verifikasi jawaban dengan kunci jawaban
                         $question = Question::with('options')->find($answer['question_id']);
+                        Log::info("question ", [$question]);
                         if ($question) {
-                            if ($question->type === Question::TYPE_MULTIPLE_CHOICE || $question->type === Question::TYPE_TRUE_FALSE) {
-                                // Pilihan ganda, answer berisi question_option_id
-                                $questionOptionId = $answer['answer'];
+                            if ($question->question_type === Question::TYPE_MULTIPLE_CHOICE || $question->question_type === Question::TYPE_TRUE_FALSE || $question->question_type === Question::TYPE_SINGLE_CHOICE) {
+                                // Pilihan ganda, question_option_id bisa dari field 'question_option_id' atau 'answer'
+                                $questionOptionId = $answer['question_option_id'] ?? $answer['answer'] ?? null;
                                 $correctOption = $question->options->where('is_correct', true)->first();
 
                                 if ($correctOption && $correctOption->id == $questionOptionId) {
                                     $isCorrect = true;
                                     $score = $question->score ?? 1;
                                 }
+                                Log::info("masuk check benar / salah", [$isCorrect, $score]);
                             } else {
                                 // Essay
-                                $isCorrect = true; // Essay perlu dinilai manual nanti, asumsikan benar sementara
+                                $isCorrect = true; // Essay perlu dinilai manual nanti
                                 $score = 0; // Tidak langsung diberi nilai penuh
                             }
                         }
 
-                        return [
-                            'user_exam_id' => $answer['user_exam_id'],
-                            'question_id' => $answer['question_id'],
-                            'answer' => $answer['answer'],
-                            'question_option_id' => $questionOptionId,
-                            'is_correct' => $isCorrect,
-                            'score' => $score,
-                            'time_spent' => $answer['time_spent'] ?? 0,
-                            'created_at' => $answer['created_at'] ?? now(),
-                            'updated_at' => $answer['updated_at'] ?? now(),
-                        ];
-                    }, $answers);
+                        // Cek apakah jawaban sudah ada
+                        $existing = \App\Models\UserAnswer::where('user_exam_id', $answer['user_exam_id'])
+                            ->where('question_id', $answer['question_id'])
+                            ->first();
 
-                    \App\Models\UserAnswer::upsert(
-                        $answerRows,
-                        ['user_exam_id', 'question_id'], // unique keys (membutuhkan index unique di DB)
-                        ['answer', 'question_option_id', 'is_correct', 'score', 'time_spent', 'updated_at'] // update columns
-                    );
+                        Log::info("Check data jawaban ujian user ", [$existing]);
+
+                        if ($existing) {
+                            // Update jawaban yang sudah ada
+                            $existing->update([
+                                'answer' => $answer['answer'] ?? $existing->answer,
+                                'question_option_id' => $questionOptionId,
+                                'is_correct' => $isCorrect,
+                                'score' => $score,
+                                'updated_at' => Carbon::parse($answer['updated_at'] ?? now()),
+                            ]);
+                        } else {
+                            // Insert jawaban baru
+                            \App\Models\UserAnswer::create([
+                                'id' => \Illuminate\Support\Str::uuid()->toString(),
+                                'user_exam_id' => $answer['user_exam_id'],
+                                'question_id' => $answer['question_id'],
+                                'answer' => $answer['answer'] ?? null,
+                                'question_option_id' => $questionOptionId,
+                                'is_correct' => $isCorrect,
+                                'score' => $score,
+                                'created_at' => Carbon::parse($answer['created_at'] ?? now()),
+                                'updated_at' => Carbon::parse($answer['updated_at'] ?? now()),
+                            ]);
+                        }
+                    }
+
                     $userExamIds = array_unique(array_column($answers, 'user_exam_id'));
+
+                    // Hapus migration yang tidak jadi dipakai
+                    // (unique constraint tidak jadi ditambahkan)
                 }
 
                 // 3. Recalculate current_score
                 $updatedScores = [];
                 foreach ($userExamIds as $userExamId) {
                     $totalScore = (int) \App\Models\UserAnswer::where('user_exam_id', $userExamId)->sum('score');
-                    UserExam::where('id', $userExamId)->update(['current_score' => $totalScore]);
+                    UserExam::where('id', $userExamId)->update(['current_score' => $totalScore, 'score' => $totalScore]);
                     $updatedScores[$userExamId] = $totalScore;
                 }
+                Log::info("updatedScores ", [$updatedScores]);
 
                 // 4. (Optional) Process Cheat Counters if needed to DB
                 // Saat ini cheat dihandle realtime, bisa ditambahkan jika ingin persistensi.
@@ -178,6 +184,7 @@ class ExamMonitoringService extends BaseService
                         ->pluck('total', 'code')
                         ->toArray();
                 }
+                Log::info("ExamCategories", [$examCategoriesTotal]);
 
                 // 5. Emit back to Node.js
                 // Bulk aggregate answers for all active user_exams
@@ -210,6 +217,7 @@ class ExamMonitoringService extends BaseService
                         ];
                     }
                 }
+                Log::info("answerAggregates ", [$answerAggregates, $userExamIds]);
 
                 foreach ($updatedScores as $userExamId => $score) {
                     $userExam = UserExam::with(['user.student', 'exam'])->find($userExamId);
@@ -288,10 +296,11 @@ class ExamMonitoringService extends BaseService
                         );
                     }
                 }
+                Log::info("success bulk", [$updatedScores]);
 
                 return ['success' => true];
             } catch (\Exception $e) {
-                \Illuminate\Support\Facades\Log::error('Bulk Sync Error: ' . $e->getMessage());
+                Log::error('Bulk Sync Error: ' . $e->getMessage());
                 throw $e;
             }
         });
@@ -481,8 +490,8 @@ class ExamMonitoringService extends BaseService
                     'name' => $studentName,
                     'status' => $status,
                     'timeRemaining' => $userExam->status === UserExam::STATUS_IN_PROGRESS || $userExam->status === UserExam::STATUS_PENDING ? $timeRemaining : 0, // Based on FE's note: time_spent replaced by timeRemaining
-                    'totalScore' => (int) $userExam->score ?? 0,
-                    'currentTotalScore' => (int) $userExam->current_score ?? 0,
+                    'totalScore' => (int) ($userExam->current_score ?: $userExam->score ?? 0),
+                    'currentTotalScore' => (int) ($userExam->current_score ?: $userExam->score ?? 0),
                     'categories' => (object) $categories
                 ];
             }

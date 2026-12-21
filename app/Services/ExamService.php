@@ -1126,6 +1126,73 @@ class ExamService extends BaseService
         });
     }
 
+    /**
+     * Kumpulkan jawaban siswa (DB, ditimpa jawaban Redis yang belum tersinkron)
+     * dalam format yang diterima finishExam(). Tidak menghapus Redis.
+     */
+    public function collectAnswersForFinish(UserExam $userExam): array
+    {
+        $items = [];
+        foreach (UserAnswer::where('user_exam_id', $userExam->id)->get() as $answer) {
+            $items[$answer->question_id] = array_filter([
+                'question_id' => $answer->question_id,
+                'question_option_id' => $answer->question_option_id,
+                'answer' => $answer->answer,
+                'time_spent' => $answer->time_spent,
+            ], fn ($v) => $v !== null);
+        }
+
+        $pending = \Illuminate\Support\Facades\Redis::hgetall("exam:{$userExam->exam_id}:answers:{$userExam->id}");
+        foreach ($pending ?: [] as $questionId => $json) {
+            $data = json_decode($json, true) ?: [];
+            $item = ['question_id' => $questionId, 'time_spent' => $data['time_spent'] ?? 0];
+            if (!empty($data['question_option_id'])) {
+                $item['question_option_id'] = $data['question_option_id'];
+            }
+            if (!empty($data['answer'])) {
+                $item['answer'] = $data['answer'];
+            }
+            $items[$questionId] = $item;
+        }
+
+        return array_values($items);
+    }
+
+    /**
+     * Buka kembali ujian yang di-force-submit admin. start_time digeser maju
+     * sebesar lama siswa keluar, sehingga sisa waktu tetap sama.
+     */
+    public function resumeExam(string $userExamId): array
+    {
+        return DB::transaction(function () use ($userExamId) {
+            $userExam = UserExam::with('exam')->lockForUpdate()->find($userExamId);
+            if (!$userExam) {
+                return $this->errorResponse('Data ujian siswa tidak ditemukan', null, 404);
+            }
+            if (!$userExam->isCompleted() || !$userExam->start_time || !$userExam->end_time) {
+                return $this->errorResponse('Ujian siswa ini tidak dalam status selesai', null, 400);
+            }
+
+            $now = Carbon::now();
+            if ($userExam->exam->end_date && $now->gt($userExam->exam->end_date)) {
+                return $this->errorResponse('Waktu ujian sudah berakhir, tidak bisa diteruskan', null, 400);
+            }
+
+            $usedSeconds = $userExam->start_time->diffInSeconds($userExam->end_time);
+            if ($userExam->exam->duration * 60 - $usedSeconds <= 0) {
+                return $this->errorResponse('Sisa waktu siswa sudah habis', null, 400);
+            }
+
+            $userExam->update([
+                'start_time' => $userExam->start_time->copy()->addSeconds($userExam->end_time->diffInSeconds($now)),
+                'end_time' => null,
+                'status' => UserExam::STATUS_IN_PROGRESS,
+            ]);
+
+            return $this->successResponse($userExam->fresh(), 'Ujian berhasil diteruskan');
+        });
+    }
+
     private function createUserExamsForGroups(Exam $exam, array $groupIds): void
     {
         $students = Student::with('user')

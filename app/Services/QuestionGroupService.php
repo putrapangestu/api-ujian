@@ -211,7 +211,7 @@ class QuestionGroupService extends BaseService
                     'display_question_count' => $originalGroup->display_question_count,
                     'number_start' => null,
                     'number_end' => null,
-                    'status' => 'draft',
+                    'status' => 'active',
                 ]);
 
                 // 2. Clone each question + its options
@@ -332,7 +332,7 @@ class QuestionGroupService extends BaseService
                     $name = trim($row[0]);
                     $code = trim($row[1]);
                     $description = trim($row[2] ?? '');
-                    $status = trim($row[3] ?? 'draft');
+                    $status = trim($row[3] ?? 'active');
 
                     if (empty($name) || empty($code)) {
                         $errors[] = "Baris $rowNumber: Nama dan kode wajib diisi";
@@ -341,7 +341,7 @@ class QuestionGroupService extends BaseService
 
                     // Validasi status
                     if (!in_array($status, ['active', 'inactive', 'draft'])) {
-                        $status = 'draft';
+                        $status = 'active';
                     }
 
                     $groups[] = [

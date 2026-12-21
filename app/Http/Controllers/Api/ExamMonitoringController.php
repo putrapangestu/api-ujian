@@ -271,7 +271,12 @@ class ExamMonitoringController extends Controller
         $userExam = \App\Models\UserExam::find($request->user_exam_id);
 
         // Panggil method finishExam dari ExamService dengan parameter yang benar
-        $result = $examService->finishExam($userExam->exam_id, $userExam->user_id, []);
+        // Sertakan jawaban DB + Redis agar jawaban yang belum tersinkron tidak hilang
+        $result = $examService->finishExam(
+            $userExam->exam_id,
+            $userExam->user_id,
+            $examService->collectAnswersForFinish($userExam)
+        );
 
         // Cek hasil sebelum mengembalikan response sukses
         if (!$result['success']) {
@@ -290,6 +295,38 @@ class ExamMonitoringController extends Controller
         );
 
         return $this->successResponse(null, 'Peserta dihentikan paksa.');
+    }
+
+    /**
+     * Teruskan ujian siswa yang sudah di-force-submit
+     */
+    #[OA\Post(
+        path: "/exam-monitoring/resume",
+        summary: "Teruskan ujian siswa yang dihentikan paksa",
+        tags: ["Exam Monitoring"],
+        requestBody: new OA\RequestBody(
+            required: true,
+            content: new OA\JsonContent(
+                properties: [
+                    new OA\Property(property: "user_exam_id", type: "string"),
+                ]
+            )
+        ),
+        responses: [new OA\Response(response: 200, description: "Success")]
+    )]
+    public function resumeExam(Request $request, \App\Services\ExamService $examService)
+    {
+        $request->validate([
+            'user_exam_id' => 'required|exists:user_exams,id'
+        ]);
+
+        $result = $examService->resumeExam($request->user_exam_id);
+
+        if (!$result['success']) {
+            return $this->errorResponse($result['message'] ?? 'Gagal meneruskan ujian', 400);
+        }
+
+        return $this->successResponse(null, $result['message']);
     }
 
     /**

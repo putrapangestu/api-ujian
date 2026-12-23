@@ -925,7 +925,6 @@ class ExamService extends BaseService
 
                 $processed = 0;
                 $invalidQuestions = [];
-                $categoryScores = [];
 
                 if (!empty($questions) && is_array($questions)) {
                     // Preprocess questions untuk mengatasi problem stringified JSON array dari FE
@@ -1010,29 +1009,6 @@ class ExamService extends BaseService
                             $score = $category->unanswered_score ?? 0;
                         }
 
-                        // Accumulate scores per category
-                        if ($category) {
-                            $categoryCode = strtoupper($category->code ?? 'OTHER');
-                            if (!isset($categoryScores[$categoryCode])) {
-                                $categoryScores[$categoryCode] = [
-                                    'category_name' => $category->name,
-                                    'category_code' => $category->code,
-                                    'score' => 0,
-                                    'correct' => 0,
-                                    'wrong' => 0,
-                                ];
-                            }
-
-                            $categoryScores[$categoryCode]['score'] += $score;
-                            if ($questionOptionIdInput === null && $answerText === null) {
-                                // Unanswered — tidak masuk correct/wrong
-                            } elseif ($isCorrect) {
-                                $categoryScores[$categoryCode]['correct']++;
-                            } else {
-                                $categoryScores[$categoryCode]['wrong']++;
-                            }
-                        }
-
                         $finalAnswerText = is_array($answerText) ? json_encode($answerText) : $answerText;
 
                         $payload = [
@@ -1080,10 +1056,32 @@ class ExamService extends BaseService
                     }
                 }
 
-                // HITUNG TOTAL dari accumulated categoryScores
+                // Hitung dari semua jawaban tersimpan, bukan hanya yang dikirim browser
+                $categoryScores = [];
                 $totalScore = 0;
-                foreach ($categoryScores as $cs) {
-                    $totalScore += $cs['score'];
+                $saved = UserAnswer::with('question.questionGroup.questionCategory')
+                    ->where('user_exam_id', $userExam->id)
+                    ->get();
+
+                foreach ($saved as $answer) {
+                    $totalScore += $answer->score;
+                    $category = $answer->question?->questionGroup?->questionCategory;
+                    if (!$category) {
+                        continue;
+                    }
+
+                    $code = strtoupper($category->code ?? 'OTHER');
+                    $categoryScores[$code] ??= [
+                        'category_name' => $category->name,
+                        'category_code' => $category->code,
+                        'score' => 0,
+                        'correct' => 0,
+                        'wrong' => 0,
+                    ];
+                    $categoryScores[$code]['score'] += $answer->score;
+                    if (!empty($answer->answer) || $answer->question_option_id) {
+                        $categoryScores[$code][$answer->is_correct ? 'correct' : 'wrong']++;
+                    }
                 }
 
                 // Update user_exam dengan computed total
@@ -1134,10 +1132,14 @@ class ExamService extends BaseService
     {
         $items = [];
         foreach (UserAnswer::where('user_exam_id', $userExam->id)->get() as $answer) {
+            // Pilihan ganda disimpan sebagai daftar id di kolom answer
+            $options = json_decode($answer->answer ?? '', true);
+            $options = is_array($options) ? $options : null;
+
             $items[$answer->question_id] = array_filter([
                 'question_id' => $answer->question_id,
-                'question_option_id' => $answer->question_option_id,
-                'answer' => $answer->answer,
+                'question_option_id' => $answer->question_option_id ?? $options,
+                'answer' => $options ? null : $answer->answer,
                 'time_spent' => $answer->time_spent,
             ], fn ($v) => $v !== null);
         }

@@ -479,8 +479,14 @@ class ExamController extends Controller
             ->orderBy('created_at', 'asc')
             ->get();
 
-        $formattedQuestions = $userAnswers->map(function ($userAnswer, $index) {
+        // Jawaban terbaru yang belum tersinkron ke DB
+        $pending = $userExam->status === UserExam::STATUS_IN_PROGRESS
+            ? \Illuminate\Support\Facades\Redis::hgetall("exam:{$exam->id}:answers:{$userExam->id}")
+            : [];
+
+        $formattedQuestions = $userAnswers->map(function ($userAnswer, $index) use ($pending) {
             $question = $userAnswer->question;
+            $cached = json_decode($pending[$question?->id] ?? '', true) ?: [];
             return [
                 'id'                 => $userAnswer->id,
                 'question_id'        => $question?->id,
@@ -497,13 +503,19 @@ class ExamController extends Controller
                         'option_text' => $option->option_text
                     ];
                 }),
-                'answer'             => $userAnswer->answer,
-                'question_option_id' => $userAnswer->question_option_id,
+                'answer'             => $cached['answer'] ?? $userAnswer->answer,
+                'question_option_id' => $cached['question_option_id'] ?? $userAnswer->question_option_id,
                 'is_correct'         => $userAnswer->is_correct,
             ];
         });
 
+        // Sisa waktu dihitung pakai jam server; jam perangkat siswa tidak bisa dipercaya
+        $timeRemaining = $userExam->start_time
+            ? max(0, (int) ($exam->duration * 60 - $userExam->start_time->diffInSeconds(now())))
+            : null;
+
         return $this->successResponse([
+            'time_remaining'  => $timeRemaining,
             'exam'            => $exam,
             'user_exam'       => $userExam,
             'questions'       => $formattedQuestions,
